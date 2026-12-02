@@ -1,6 +1,6 @@
 // Legacy Discord verification bot. Runs on the same PC as the MTA server (free, no hosting).
 const http = require('http');
-const { Client, GatewayIntentBits, REST, Routes, SlashCommandBuilder, MessageFlags } = require('discord.js');
+const { Client, GatewayIntentBits, REST, Routes, SlashCommandBuilder, MessageFlags, EmbedBuilder } = require('discord.js');
 let file = {};
 try { file = require('./config.json'); } catch {}
 const E = process.env;
@@ -11,6 +11,9 @@ const cfg = {
   roleId: E.ROLE_ID || file.roleId || '',
   secret: E.BRIDGE_SECRET || file.secret,
   port: Number(E.PORT || file.port || 3100),
+  reportChannel: E.REPORT_CHANNEL_ID || file.reportChannel || '',
+  ghToken: E.GITHUB_TOKEN || file.ghToken || '',
+  ghRepo: E.GITHUB_REPO || file.ghRepo || '',   // owner/name
 };
 
 const codes = new Map();      // CODE -> { account, exp }
@@ -53,9 +56,94 @@ client.on('interactionCreate', async (i) => {
   i.reply({ content: `Account **${e.account}** linked! Go back to the game, your avatar shows up in a few seconds.`, ...eph });
 });
 
+// ---- in-game reports -> Discord channel (+ GitHub issue when configured)
+const TYPE_COLOR = { bug: 0xe74c3c, enhancement: 0x3498db, map: 0x2ecc71 };
+async function handleReport(r) {
+  const type = ['bug', 'enhancement', 'map'].includes(r.type) ? r.type : 'bug';
+  const title = String(r.title || '').slice(0, 100);
+  const text = String(r.body || '').slice(0, 1800);
+  const who = `${String(r.player || '?').slice(0, 40)} (${String(r.account || 'guest').slice(0, 40)})`;
+  let issueUrl = null, issueNumber = null, msgId = null;
+  if (cfg.ghToken && cfg.ghRepo) {
+    try {
+      const resp = await fetch(`https://api.github.com/repos/${cfg.ghRepo}/issues`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${cfg.ghToken}`, Accept: 'application/vnd.github+json', 'User-Agent': 'legacy-bot', 'Content-Type': 'application/json' },
+        body: JSON.stringify({ title: `[${type}] ${title}`, body: `${text}\n\n---\nReported in game by **${who}**`, labels: [type] }),
+      });
+      const data = await resp.json();
+      if (resp.ok) { issueUrl = data.html_url; issueNumber = data.number; } else console.log('GitHub:', resp.status, data.message);
+    } catch (e) { console.log('GitHub error:', e.message); }
+  }
+  if (cfg.reportChannel) {
+    try {
+      const ch = await client.channels.fetch(cfg.reportChannel);
+      const emb = new EmbedBuilder()
+        .setColor(TYPE_COLOR[type]).setTitle(`[${type}] ${title}`).setDescription(text)
+        .addFields({ name: 'Reported by', value: who, inline: true }, { name: 'Type', value: type, inline: true })
+        .setTimestamp();
+      if (issueUrl) emb.addFields({ name: 'GitHub issue', value: issueUrl });
+      const sent = await ch.send({ embeds: [emb], allowedMentions: { parse: [] } });
+      msgId = sent.id;
+    } catch (e) { console.log('Discord report error:', e.message); }
+  }
+  return { issue: issueNumber, msg: msgId };
+}
+
+// ---- report status: close/reopen the GitHub issue and recolour the Discord embed
+async function handleStatus(r) {
+  const closed = r.status === 'resolved';
+  if (cfg.ghToken && cfg.ghRepo && r.issue) {
+    try {
+      await fetch(`https://api.github.com/repos/${cfg.ghRepo}/issues/${Number(r.issue)}`, {
+        method: 'PATCH',
+        headers: { Authorization: `Bearer ${cfg.ghToken}`, Accept: 'application/vnd.github+json', 'User-Agent': 'legacy-bot', 'Content-Type': 'application/json' },
+        body: JSON.stringify(closed ? { state: 'closed', state_reason: 'completed' } : { state: 'open' }),
+      });
+    } catch (e) { console.log('GitHub status error:', e.message); }
+  }
+  if (cfg.reportChannel && r.msg) {
+    try {
+      const ch = await client.channels.fetch(cfg.reportChannel);
+      const m = await ch.messages.fetch(String(r.msg));
+      const emb = EmbedBuilder.from(m.embeds[0]);
+      const plain = (emb.data.title || '').replace(/^✅ /, '');
+      const type = (plain.match(/^\[(\w+)\]/) || [])[1];
+      emb.setTitle(closed ? `✅ ${plain}` : plain).setColor(closed ? 0x57f287 : (TYPE_COLOR[type] || 0xe74c3c));
+      await m.edit({ embeds: [emb] });
+    } catch (e) { console.log('Discord status error:', e.message); }
+  }
+}
+
+// ---- GitHub webhook -> events for the game (issue closed / reopened / new comment)
+const crypto = require('crypto');
+let ghEvents = [];
+function handleGithub(raw, sig, event) {
+  const secret = process.env.GITHUB_WEBHOOK_SECRET;
+  if (!secret) return false;
+  const want = 'sha256=' + crypto.createHmac('sha256', secret).update(raw).digest('hex');
+  if (!sig || sig.length !== want.length || !crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(want))) return false;
+  const p = JSON.parse(raw);
+  const clean = s => String(s || '').replace(/[\t\r\n]+/g, ' ').slice(0, 300);
+  if (event === 'issues' && (p.action === 'closed' || p.action === 'reopened')) {
+    ghEvents.push({ issue: p.issue.number, kind: p.action, text: '', who: p.sender && p.sender.login });
+  } else if (event === 'issue_comment' && p.action === 'created' && p.comment) {
+    ghEvents.push({ issue: p.issue.number, kind: 'comment', text: clean(p.comment.body), who: p.comment.user && p.comment.user.login });
+  }
+  return true;
+}
 // HTTP bridge for the MTA server (protected by the secret header)
 http.createServer((req, res) => {
   if (req.url === '/' || req.url === '/health') { res.writeHead(200); return res.end('ok'); }
+  if (req.method === 'POST' && req.url === '/github') {
+    let raw = '';
+    req.on('data', c => { raw += c; if (raw.length > 200000) req.destroy(); });
+    req.on('end', () => {
+      try { const ok = handleGithub(raw, req.headers['x-hub-signature-256'], req.headers['x-github-event']); res.writeHead(ok ? 200 : 403); res.end(); }
+      catch { res.writeHead(400); res.end(); }
+    });
+    return;
+  }
   if (req.headers['x-secret'] !== cfg.secret) { res.writeHead(403); return res.end(); }
   if (req.method === 'POST' && req.url === '/register') {
     let body = '';
@@ -72,11 +160,31 @@ http.createServer((req, res) => {
     const out = results.map(r => `${r.account}\t${r.id}`).join('\n');
     results = [];
     res.writeHead(200, { 'Content-Type': 'text/plain' }); res.end(out);
-  } else { res.writeHead(404); res.end(); }
-}).listen(cfg.port, '0.0.0.0', () => console.log('Ponte MTA na porta ' + cfg.port));
+  } else if (req.method === 'POST' && req.url === '/report') {
+    let body = '';
+    req.on('data', c => { body += c; if (body.length > 8000) req.destroy(); });
+    req.on('end', () => {
+      let data; try { data = JSON.parse(body); } catch { res.writeHead(400); return res.end('bad'); }
+      handleReport(data).then(out => { res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(out)); })
+        .catch(() => { res.writeHead(500); res.end('err'); });
+    });
+  } else if (req.method === 'POST' && req.url === '/status') {
+    let body = '';
+    req.on('data', c => { body += c; if (body.length > 2000) req.destroy(); });
+    req.on('end', () => {
+      try { handleStatus(JSON.parse(body)); res.writeHead(200); res.end('ok'); }
+      catch { res.writeHead(400); res.end('bad'); }
+    });
+  } else if (req.method === 'GET' && req.url === '/events') {
+    const out = ghEvents.map(e => `${e.issue}\t${e.kind}\t${e.who || ''}\t${e.text}`).join('\n');
+    ghEvents = [];
+    res.writeHead(200, { 'Content-Type': 'text/plain' }); res.end(out);
+  } else { res.writeHead(404); res.end(); }}).listen(cfg.port, '0.0.0.0', () => console.log('Ponte MTA na porta ' + cfg.port));
 
 setInterval(() => { for (const [k, v] of codes) if (v.exp < Date.now()) codes.delete(k); }, 60000);
 client.login(cfg.token);
+
+
 
 
 

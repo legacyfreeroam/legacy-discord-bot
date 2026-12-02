@@ -1,0 +1,7 @@
+﻿{
+  "name": "legacy-discord-bot",
+  "version": "1.0.0",
+  "private": true,
+  "main": "index.js",
+  "dependencies": { "discord.js": "^14.16.0" }
+}

@@ -15,6 +15,7 @@ const cfg = {
   ghToken: E.GITHUB_TOKEN || file.ghToken || '',
   ghRepo: E.GITHUB_REPO || file.ghRepo || '',   // owner/name
   statusChannel: E.STATUS_CHANNEL_ID || file.statusChannel || '',
+  serverAddress: E.SERVER_ADDRESS || file.serverAddress || '26.47.11.0:22003',
 };
 
 const codes = new Map();      // CODE -> { account, exp }
@@ -70,11 +71,12 @@ function liveEmbed() {
   const d = live.data;
   const fresh = d && Date.now() - live.at < 120000;
   const emb = new EmbedBuilder().setFooter({ text: 'legacy-live' }).setTimestamp(live.at || bootAt);
-  if (!fresh) return emb.setColor(0xe74c3c).setTitle('Legacy Freeroam').setDescription('🔴 The server is offline or restarting.');
+  if (!fresh) return emb.setColor(0xe74c3c).setTitle('Legacy Freeroam').setDescription('🔴 The server is offline or restarting.').addFields({ name: '🔗 Connect', value: '`mtasa://' + cfg.serverAddress + '`' });
   emb.setColor(0x2ecc71).setTitle('Legacy Freeroam — Live').setDescription(`🟢 **${d.online}/${d.max}** players online`);
   const pl = Array.isArray(d.players) ? d.players : [];
   let lines = pl.slice(0, 20).map(p => `\`Lv ${p.level}\` **${p.name}**${p.clan ? ` · ${p.clan}` : ''}`).join('\n');
   if (pl.length > 20) lines += `\n… and ${pl.length - 20} more`;
+  emb.addFields({ name: '🔗 Connect', value: '`mtasa://' + cfg.serverAddress + '`\nIP: `' + cfg.serverAddress + '`' });
   emb.addFields({ name: '👥 Players', value: lines || 'Nobody online right now.' });
   if (d.top) emb.addFields({ name: '🏆 Top player online', value: `**${d.top.name}** · Level ${d.top.level}`, inline: true });
   const ev = [];
@@ -255,7 +257,7 @@ http.createServer((req, res) => {
     let body = '';
     req.on('data', c => { body += c; if (body.length > 60000) req.destroy(); });
     req.on('end', () => {
-      try { let d = JSON.parse(body); if (Array.isArray(d)) d = d[0]; live = { at: Date.now(), data: d }; res.writeHead(200); res.end('ok'); }
+      try { let d = JSON.parse(body); if (Array.isArray(d)) d = d[0]; if (!live.data) console.log('live status received from the game'); live = { at: Date.now(), data: d }; res.writeHead(200); res.end('ok'); }
       catch { res.writeHead(400); res.end('bad'); }
     });
   } else if (req.method === 'POST' && req.url === '/status') {

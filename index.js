@@ -62,10 +62,11 @@ function pushAvatar(id) {
   const now = Date.now();
   if (now - (lastAvatarPush.get(id) || 0) < 20000) return;
   lastAvatarPush.set(id, now);
+  console.log('avatar event queued for', id);
   ghEvents.push({ issue: 0, kind: 'avatar', who: String(id), text: '' });
 }
-client.on('userUpdate', (oldU, newU) => { if (oldU.avatar !== newU.avatar) pushAvatar(newU.id); });
-client.on('guildMemberUpdate', (oldM, newM) => { if (oldM.user && newM.user && oldM.user.avatar !== newM.user.avatar) pushAvatar(newM.id); });
+client.on('userUpdate', (oldU, newU) => { console.log('userUpdate', newU.id); pushAvatar(newU.id); });
+client.on('guildMemberUpdate', (oldM, newM) => { console.log('guildMemberUpdate', newM.id); pushAvatar(newM.id); });
 
 // ---- in-game reports -> Discord channel (+ GitHub issue when configured)
 const TYPE_COLOR = { bug: 0xe74c3c, enhancement: 0x3498db, map: 0x2ecc71 };

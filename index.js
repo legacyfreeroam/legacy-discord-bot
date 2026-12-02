@@ -78,11 +78,15 @@ async function handleReport(r) {
   if (cfg.reportChannel) {
     try {
       const ch = await client.channels.fetch(cfg.reportChannel);
+      const repoName = cfg.ghRepo ? cfg.ghRepo.split('/')[1] : 'legacy-reports';
       const emb = new EmbedBuilder()
-        .setColor(TYPE_COLOR[type]).setTitle(`[${type}] ${title}`).setDescription(text)
-        .addFields({ name: 'Reported by', value: who, inline: true }, { name: 'Type', value: type, inline: true })
+        .setColor(TYPE_COLOR[type])
+        .setAuthor({ name: repoName })
+        .setTitle(issueNumber ? `[${repoName}] Issue opened: #${issueNumber} ${title}` : `Report: ${title}`)
+        .setDescription(`${text}\n\n\nCreated by: **${who}**\n\n**Label:** ${type}`)
+        .setFooter({ text: type })
         .setTimestamp();
-      if (issueUrl) emb.addFields({ name: 'GitHub issue', value: issueUrl });
+      if (issueUrl) emb.setURL(issueUrl);
       const sent = await ch.send({ embeds: [emb], allowedMentions: { parse: [] } });
       msgId = sent.id;
     } catch (e) { console.log('Discord report error:', e.message); }
@@ -108,7 +112,7 @@ async function handleStatus(r) {
       const m = await ch.messages.fetch(String(r.msg));
       const emb = EmbedBuilder.from(m.embeds[0]);
       const plain = (emb.data.title || '').replace(/^✅ /, '');
-      const type = (plain.match(/^\[(\w+)\]/) || [])[1];
+      const type = emb.data.footer && emb.data.footer.text;
       emb.setTitle(closed ? `✅ ${plain}` : plain).setColor(closed ? 0x57f287 : (TYPE_COLOR[type] || 0xe74c3c));
       await m.edit({ embeds: [emb] });
     } catch (e) { console.log('Discord status error:', e.message); }
@@ -127,10 +131,28 @@ function handleGithub(raw, sig, event) {
   const clean = s => String(s || '').replace(/[\t\r\n]+/g, ' ').slice(0, 300);
   if (event === 'issues' && (p.action === 'closed' || p.action === 'reopened')) {
     ghEvents.push({ issue: p.issue.number, kind: p.action, text: '', who: p.sender && p.sender.login });
+    postActivity(p, p.action === 'closed' ? 'Issue closed' : 'Issue reopened', null);
   } else if (event === 'issue_comment' && p.action === 'created' && p.comment) {
     ghEvents.push({ issue: p.issue.number, kind: 'comment', text: clean(p.comment.body), who: p.comment.user && p.comment.user.login });
+    postActivity(p, 'New comment on issue', p.comment.body);
   }
   return true;
+}
+
+// GitHub-style activity card in the Discord channel (like the TFF github-issues room)
+async function postActivity(p, label, body) {
+  if (!cfg.reportChannel) return;
+  try {
+    const ch = await client.channels.fetch(cfg.reportChannel);
+    const who = (p.comment && p.comment.user) || p.sender || {};
+    const emb = new EmbedBuilder()
+      .setColor(label === 'Issue closed' ? 0x8957e5 : label === 'Issue reopened' ? 0x3fb950 : 0x58a6ff)
+      .setAuthor({ name: who.login || 'GitHub', iconURL: who.avatar_url })
+      .setTitle(`[${p.repository.name}] ${label}: #${p.issue.number} ${p.issue.title}`.slice(0, 250))
+      .setURL((p.comment && p.comment.html_url) || p.issue.html_url);
+    if (body) emb.setDescription(String(body).slice(0, 1500));
+    await ch.send({ embeds: [emb], allowedMentions: { parse: [] } });
+  } catch (e) { console.log('Discord activity error:', e.message); }
 }
 // HTTP bridge for the MTA server (protected by the secret header)
 http.createServer((req, res) => {

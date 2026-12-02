@@ -1,4 +1,4 @@
-﻿// Legacy Discord verification bot. Runs on the same PC as the MTA server (free, no hosting).
+// Legacy Discord verification bot. Runs on the same PC as the MTA server (free, no hosting).
 const http = require('http');
 const { Client, GatewayIntentBits, REST, Routes, SlashCommandBuilder, MessageFlags } = require('discord.js');
 let file = {};
@@ -21,30 +21,36 @@ const client = new Client({ intents: [GatewayIntentBits.Guilds] });
 
 client.once('clientReady', async () => {
   const cmd = new SlashCommandBuilder()
-    .setName('verificar')
-    .setDescription('Liga a tua conta do jogo ao Discord')
-    .addStringOption(o => o.setName('codigo').setDescription('O codigo que o jogo te deu (/linkdiscord)').setRequired(true));
+    .setName('verify')
+    .setDescription('Link your in-game account to Discord')
+    .addStringOption(o => o.setName('codigo').setDescription('The code the game gave you (/linkdiscord)').setRequired(true));
   const rest = new REST({ version: '10' }).setToken(cfg.token);
-  await rest.put(Routes.applicationGuildCommands(client.user.id, cfg.guildId), { body: [cmd.toJSON()] });
   console.log('Bot online como', client.user.tag);
+  try {
+    await rest.put(Routes.applicationGuildCommands(client.user.id, cfg.guildId), { body: [cmd.toJSON()] });
+    console.log('Command /verify registered in guild', cfg.guildId);
+  } catch (err) {
+    console.log('ERRO a registar o comando:', err.status, err.code, err.rawError && err.rawError.message ? err.rawError.message : err.message);
+    console.log('Se for Missing Access (50001): convida o bot com o link do OAuth2 (scopes bot + applications.commands). Se for Unknown Guild: GUILD_ID errado.');
+  }
 });
 
 client.on('interactionCreate', async (i) => {
-  if (!i.isChatInputCommand() || i.commandName !== 'verificar') return;
+  if (!i.isChatInputCommand() || i.commandName !== 'verify') return;
   const eph = { flags: MessageFlags.Ephemeral };
   if (cfg.channelId && !cfg.channelId.startsWith('COLA') && i.channelId !== cfg.channelId) {
-    return i.reply({ content: `Usa este comando na sala <#${cfg.channelId}>.`, ...eph });
+    return i.reply({ content: `Use this command in <#${cfg.channelId}>.`, ...eph });
   }
   const code = i.options.getString('codigo').trim().toUpperCase();
   const e = codes.get(code);
   if (!e || e.exp < Date.now()) {
     codes.delete(code);
-    return i.reply({ content: 'Codigo invalido ou expirado. Escreve /linkdiscord no jogo para gerar outro.', ...eph });
+    return i.reply({ content: 'Invalid or expired code. Type /linkdiscord in game to get a new one.', ...eph });
   }
   codes.delete(code);
   results.push({ account: e.account, id: i.user.id });
   if (cfg.roleId) { try { await i.member.roles.add(cfg.roleId); } catch (err) { console.log('role:', err.message); } }
-  i.reply({ content: `Conta **${e.account}** ligada! Ja podes voltar ao jogo, o teu avatar aparece em segundos.`, ...eph });
+  i.reply({ content: `Account **${e.account}** linked! Go back to the game, your avatar shows up in a few seconds.`, ...eph });
 });
 
 // HTTP bridge for the MTA server (protected by the secret header)
@@ -71,4 +77,6 @@ http.createServer((req, res) => {
 
 setInterval(() => { for (const [k, v] of codes) if (v.exp < Date.now()) codes.delete(k); }, 60000);
 client.login(cfg.token);
+
+
 

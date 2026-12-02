@@ -14,6 +14,7 @@ const cfg = {
   reportChannel: E.REPORT_CHANNEL_ID || file.reportChannel || '',
   ghToken: E.GITHUB_TOKEN || file.ghToken || '',
   ghRepo: E.GITHUB_REPO || file.ghRepo || '',   // owner/name
+  statusChannel: E.STATUS_CHANNEL_ID || file.statusChannel || '',
 };
 
 const codes = new Map();      // CODE -> { account, exp }
@@ -30,15 +31,20 @@ client.once('clientReady', async () => {
   const rest = new REST({ version: '10' }).setToken(cfg.token);
   console.log('Bot online como', client.user.tag);
   try {
-    await rest.put(Routes.applicationGuildCommands(client.user.id, cfg.guildId), { body: [cmd.toJSON()] });
-    console.log('Command /verify registered in guild', cfg.guildId);
+    const playersCmd = new SlashCommandBuilder().setName('players').setDescription('Who is online on the server right now');
+    await rest.put(Routes.applicationGuildCommands(client.user.id, cfg.guildId), { body: [cmd.toJSON(), playersCmd.toJSON()] });
+    console.log('Commands /verify and /players registered in guild', cfg.guildId);
   } catch (err) {
     console.log('ERRO a registar o comando:', err.status, err.code, err.rawError && err.rawError.message ? err.rawError.message : err.message);
     console.log('Se for Missing Access (50001): convida o bot com o link do OAuth2 (scopes bot + applications.commands). Se for Unknown Guild: GUILD_ID errado.');
   }
+  if (cfg.statusChannel) { updateLive(); setInterval(updateLive, 2000); }
 });
 
 client.on('interactionCreate', async (i) => {
+  if (i.isChatInputCommand() && i.commandName === 'players') {
+    return i.reply({ embeds: [liveEmbed()] });
+  }
   if (!i.isChatInputCommand() || i.commandName !== 'verify') return;
   const eph = { flags: MessageFlags.Ephemeral };
   if (cfg.channelId && !cfg.channelId.startsWith('COLA') && i.channelId !== cfg.channelId) {
@@ -55,6 +61,49 @@ client.on('interactionCreate', async (i) => {
   if (cfg.roleId) { try { await i.member.roles.add(cfg.roleId); } catch (err) { console.log('role:', err.message); } }
   i.reply({ content: `Account **${e.account}** linked! Go back to the game, your avatar shows up in a few seconds.`, ...eph });
 });
+
+// ---- live server status: the game posts it every 30 s, the bot keeps ONE message up to date
+let live = { at: 0, data: null };
+const bootAt = Date.now();
+let lastSig = '', updating = false;
+function liveEmbed() {
+  const d = live.data;
+  const fresh = d && Date.now() - live.at < 120000;
+  const emb = new EmbedBuilder().setFooter({ text: 'legacy-live' }).setTimestamp(live.at || bootAt);
+  if (!fresh) return emb.setColor(0xe74c3c).setTitle('Legacy Freeroam').setDescription('🔴 The server is offline or restarting.');
+  emb.setColor(0x2ecc71).setTitle('Legacy Freeroam — Live').setDescription(`🟢 **${d.online}/${d.max}** players online`);
+  const pl = Array.isArray(d.players) ? d.players : [];
+  let lines = pl.slice(0, 20).map(p => `\`Lv ${p.level}\` **${p.name}**${p.clan ? ` · ${p.clan}` : ''}`).join('\n');
+  if (pl.length > 20) lines += `\n… and ${pl.length - 20} more`;
+  emb.addFields({ name: '👥 Players', value: lines || 'Nobody online right now.' });
+  if (d.top) emb.addFields({ name: '🏆 Top player online', value: `**${d.top.name}** · Level ${d.top.level}`, inline: true });
+  const ev = [];
+  if (d.ctf && d.ctf.open) {
+    ev.push(`🚩 **CTF** (${d.ctf.state}): ${d.ctf.nameA} ${d.ctf.scoreA} – ${d.ctf.scoreB} ${d.ctf.nameB}${d.ctf.map ? ` · ${d.ctf.map}` : ''} · ${d.ctf.players} playing`);
+  }
+  for (const w of (d.wars || [])) {
+    ev.push(`⚔️ **Clan war**: [${w.tagA}] ${w.scoreA} – ${w.scoreB} [${w.tagB}]${w.rounds ? ` · round ${w.round}/${w.rounds}` : ''}`);
+  }
+  emb.addFields({ name: '🎮 Events', value: ev.length ? ev.join('\n') : 'No events running right now.' });
+  return emb;
+}
+let statusMsg = null;
+async function updateLive() {
+  if (updating) return;
+  updating = true;
+  try {
+    const ch = await client.channels.fetch(cfg.statusChannel);
+    if (!statusMsg) {
+      const msgs = await ch.messages.fetch({ limit: 30 });
+      statusMsg = msgs.find(m => m.author.id === client.user.id && m.embeds[0] && m.embeds[0].footer && m.embeds[0].footer.text === 'legacy-live') || null;
+      if (!statusMsg) { statusMsg = await ch.send({ embeds: [liveEmbed()] }); try { await statusMsg.pin(); } catch {} return; }
+    }
+    const emb = liveEmbed();
+    const sig = JSON.stringify(emb.toJSON());
+    if (sig !== lastSig) { await statusMsg.edit({ embeds: [emb] }); lastSig = sig; }
+  } catch (e) { console.log('live status error:', e.message); statusMsg = null; lastSig = ''; }
+  finally { updating = false; }
+}
 
 // ---- avatar changed on Discord -> tell the game (it re-fetches that player's avatar)
 const lastAvatarPush = new Map();
@@ -201,6 +250,13 @@ http.createServer((req, res) => {
       let data; try { data = JSON.parse(body); } catch { res.writeHead(400); return res.end('bad'); }
       handleReport(data).then(out => { res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(out)); })
         .catch(() => { res.writeHead(500); res.end('err'); });
+    });
+  } else if (req.method === 'POST' && req.url === '/live') {
+    let body = '';
+    req.on('data', c => { body += c; if (body.length > 60000) req.destroy(); });
+    req.on('end', () => {
+      try { let d = JSON.parse(body); if (Array.isArray(d)) d = d[0]; live = { at: Date.now(), data: d }; res.writeHead(200); res.end('ok'); }
+      catch { res.writeHead(400); res.end('bad'); }
     });
   } else if (req.method === 'POST' && req.url === '/status') {
     let body = '';

@@ -20,13 +20,13 @@ const codes = new Map();      // CODE -> { account, exp }
 let results = [];             // [{ account, id }]
 const TTL = 5 * 60 * 1000;
 
-const client = new Client({ intents: [GatewayIntentBits.Guilds] });
+const client = new Client({ intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMembers, GatewayIntentBits.GuildPresences] });
 
 client.once('clientReady', async () => {
   const cmd = new SlashCommandBuilder()
     .setName('verify')
     .setDescription('Link your in-game account to Discord')
-    .addStringOption(o => o.setName('codigo').setDescription('The code the game gave you (/linkdiscord)').setRequired(true));
+    .addStringOption(o => o.setName('code').setDescription('The code the game gave you (/linkdiscord)').setRequired(true));
   const rest = new REST({ version: '10' }).setToken(cfg.token);
   console.log('Bot online como', client.user.tag);
   try {
@@ -44,7 +44,7 @@ client.on('interactionCreate', async (i) => {
   if (cfg.channelId && !cfg.channelId.startsWith('COLA') && i.channelId !== cfg.channelId) {
     return i.reply({ content: `Use this command in <#${cfg.channelId}>.`, ...eph });
   }
-  const code = i.options.getString('codigo').trim().toUpperCase();
+  const code = i.options.getString('code').trim().toUpperCase();
   const e = codes.get(code);
   if (!e || e.exp < Date.now()) {
     codes.delete(code);
@@ -55,6 +55,17 @@ client.on('interactionCreate', async (i) => {
   if (cfg.roleId) { try { await i.member.roles.add(cfg.roleId); } catch (err) { console.log('role:', err.message); } }
   i.reply({ content: `Account **${e.account}** linked! Go back to the game, your avatar shows up in a few seconds.`, ...eph });
 });
+
+// ---- avatar changed on Discord -> tell the game (it re-fetches that player's avatar)
+const lastAvatarPush = new Map();
+function pushAvatar(id) {
+  const now = Date.now();
+  if (now - (lastAvatarPush.get(id) || 0) < 20000) return;
+  lastAvatarPush.set(id, now);
+  ghEvents.push({ issue: 0, kind: 'avatar', who: String(id), text: '' });
+}
+client.on('userUpdate', (oldU, newU) => { if (oldU.avatar !== newU.avatar) pushAvatar(newU.id); });
+client.on('guildMemberUpdate', (oldM, newM) => { if (oldM.user && newM.user && oldM.user.avatar !== newM.user.avatar) pushAvatar(newM.id); });
 
 // ---- in-game reports -> Discord channel (+ GitHub issue when configured)
 const TYPE_COLOR = { bug: 0xe74c3c, enhancement: 0x3498db, map: 0x2ecc71 };

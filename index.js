@@ -67,7 +67,75 @@ client.on('interactionCreate', async (i) => {
 let live = { at: 0, data: null };
 const bootAt = Date.now();
 let lastSig = '', updating = false;
+// Modern status card: brand colour, slot bar, stat row, monospace player table, event chips
 function liveEmbed() {
+  const d = live.data;
+  const fresh = d && Date.now() - live.at < 120000;
+  const g = client.guilds.cache.get(cfg.guildId);
+  const icon = g && g.iconURL ? g.iconURL({ size: 128 }) : undefined;
+  const showIp = String(E.SHOW_SERVER_ADDRESS || '').toLowerCase() === 'true';
+  const emb = new EmbedBuilder()
+    .setAuthor({ name: 'LEGACY FREEROAM', iconURL: icon })
+    .setFooter({ text: 'legacy-live · updates automatically' })
+    .setTimestamp(live.at || bootAt);
+  if (icon) emb.setThumbnail(icon);
+  if (!fresh) {
+    return emb.setColor(0xe74c3c).setTitle('🔴  Server offline')
+      .setDescription('The server is restarting or temporarily unavailable.\nThis card updates by itself as soon as it is back.');
+  }
+  const online = Number(d.online) || 0, max = Number(d.max) || 0;
+  const slots = 16, filled = max ? Math.min(slots, Math.round((online / max) * slots)) : 0;
+  const bar = '▰'.repeat(filled) + '▱'.repeat(slots - filled);
+  emb.setColor(0xf26522).setTitle('🟢  Server online')
+    .setDescription(`\`${bar}\`  **${online}** / ${max} players`);
+  const pl = Array.isArray(d.players) ? d.players : [];
+  const wars = d.wars || [];
+  const evCount = (d.ctf && d.ctf.open ? 1 : 0) + wars.length;
+  emb.addFields(
+    { name: '👥 Online', value: `**${online}** / ${max}`, inline: true },
+    { name: '🏆 Top player', value: d.top ? `**${d.top.name}**\nLevel ${d.top.level}` : '—', inline: true },
+    { name: '🎮 Events', value: evCount ? `**${evCount}** live` : 'None right now', inline: true },
+  );
+  if (pl.length) {
+    // Discord only colours text inside ```ansi blocks: map the in-game reputation colour to the closest of its 8 colours
+    const ESC = String.fromCharCode(27);
+    const ANSI = [[30, [90, 96, 108]], [31, [220, 50, 47]], [32, [133, 175, 0]], [33, [210, 160, 0]],
+      [34, [38, 139, 210]], [35, [211, 54, 190]], [36, [42, 175, 170]], [37, [235, 235, 240]]];
+    const nearest = (c) => {
+      const col = Array.isArray(c) && c.length >= 3 ? c : [0, 180, 255];
+      let best = 37, bd = 1e9;
+      for (const [code, rgb] of ANSI) {
+        const dd = (rgb[0] - col[0]) ** 2 + (rgb[1] - col[1]) ** 2 + (rgb[2] - col[2]) ** 2;
+        if (dd < bd) { bd = dd; best = code; }
+      }
+      return best;
+    };
+    const STAFF = ['owner', 'admin', 'administrator', 'mod', 'moderator', 'super', 'superadmin', 'warden', 'warde', 'developer', 'dev'];
+    const glyph = (b) => (STAFF.includes(String(b)) ? '★' : String(b).startsWith('vip') ? '◆' : '⬢');
+    const rows = pl.slice(0, 15).map(p => {
+      const nm = String(p.name).slice(0, 15).padEnd(15);
+      const cl = p.clan ? String(p.clan).slice(0, 12) : '';
+      const code = nearest(p.color);
+      const rep = `${glyph(p.badge)} ${String(p.rep || '0.00')}`.padEnd(9);
+      return `${ESC}[0;30m${String(p.level).padStart(3)}${ESC}[0m  ${ESC}[1;37m${nm}${ESC}[0m ${ESC}[0;${code}m${rep}${ESC}[0m ${ESC}[0;30m${cl}${ESC}[0m`.trimEnd();
+    });
+    if (pl.length > 15) rows.push(`    … +${pl.length - 15} more`);
+    emb.addFields({ name: '📋 Players', value: '```ansi\n' + `${ESC}[0;30m LV  PLAYER          REP       CLAN${ESC}[0m\n` + rows.join('\n') + '\n```' });
+  } else {
+    emb.addFields({ name: '📋 Players', value: '*Nobody online right now. Be the first!*' });
+  }
+  const ev = [];
+  if (d.ctf && d.ctf.open) {
+    ev.push(`🚩 **Capture The Flag** · ${d.ctf.state}\n> ${d.ctf.nameA} **${d.ctf.scoreA}** – **${d.ctf.scoreB}** ${d.ctf.nameB}${d.ctf.map ? ` · ${d.ctf.map}` : ''} · ${d.ctf.players} playing`);
+  }
+  for (const w of wars) {
+    ev.push(`⚔️ **Clan war**${w.rounds ? ` · round ${w.round}/${w.rounds}` : ''}\n> [${w.tagA}] **${w.scoreA}** – **${w.scoreB}** [${w.tagB}]`);
+  }
+  if (ev.length) emb.addFields({ name: '🔥 Live events', value: ev.join('\n') });
+  if (showIp) emb.addFields({ name: '🔗 Connect', value: '`mtasa://' + cfg.serverAddress + '`' });
+  return emb;
+}
+function liveEmbedOld() {
   const d = live.data;
   const fresh = d && Date.now() - live.at < 120000;
   const emb = new EmbedBuilder().setFooter({ text: 'legacy-live' }).setTimestamp(live.at || bootAt);
@@ -97,7 +165,7 @@ async function updateLive() {
     const ch = await client.channels.fetch(cfg.statusChannel);
     if (!statusMsg) {
       const msgs = await ch.messages.fetch({ limit: 30 });
-      statusMsg = msgs.find(m => m.author.id === client.user.id && m.embeds[0] && m.embeds[0].footer && m.embeds[0].footer.text === 'legacy-live') || null;
+      statusMsg = msgs.find(m => m.author.id === client.user.id && m.embeds[0] && m.embeds[0].footer && String(m.embeds[0].footer.text).startsWith('legacy-live')) || null;
       if (!statusMsg) { statusMsg = await ch.send({ embeds: [liveEmbed()] }); try { await statusMsg.pin(); } catch {} return; }
     }
     const emb = liveEmbed();
